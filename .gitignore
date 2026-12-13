@@ -1,0 +1,27 @@
+
+.env
+/prisma/schema.prisma
+# Dependencies
+node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Private certificates and keys
+*.key
+*.pem
+*.p12
+*.pfx
+
+# OS files
+.DS_Store
+Thumbs.db
+
+prisma/migrations/
