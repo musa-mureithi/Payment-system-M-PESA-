@@ -9,7 +9,9 @@ import {
     reversalTimeoutCallback,
     requestRefundReconciliation,
     reversalStatusResultCallback,
-    reversalStatusTimeoutCallback
+    reversalStatusTimeoutCallback,
+    requestPaymentReconciliation,
+   reconcilePayment
 } from "../controllers/paymentController.js";
 
 const router = express.Router();
@@ -24,8 +26,9 @@ router.post("/reversal/status/timeout", reversalStatusTimeoutCallback);
 
 // Customer endpoints 
 router.post("/stkpush",authenticate, makePayment);
-router.get("/id",authenticate, getPayment);
+router.get("/:paymentId",authenticate, getPayment);
 router.post("/:paymentId/refund",authenticate, requestRefund);
+router.post("/:paymentId/reconcile",authenticate,reconcilePayment, requestPaymentReconciliation);
 router.post("/refunds/:refundId/reconcile",authenticate, requestRefundReconciliation);
 
 export default router;

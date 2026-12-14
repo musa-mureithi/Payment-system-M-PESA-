@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import prisma from "../config/db.js";
-import { initiateStkPush } from "../services/payment/mpesaStkService.js";
+import {reconcileStkPayment} from "../services/payment/paymentReconciliationService.js";
+import { initiateStkPush, queryStkPush } from "../services/payment/mpesaStkService.js";
 import { requestMpesaReversal } from "../services/payment/mpesaReversalService.js";
 import { requestTransactionStatus } from "../services/payment/mpesaTransactionStatusService.js";
 import { verifyCallbackToken } from "../services/payment/mpesaCommon.js";
@@ -342,17 +343,57 @@ export const stkCallback = async (req, res) => {
     }
 };
 
-// GET /api/payments/:id
+// GET /api/payments/:paymentId
 export const getPayment = async (req, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid payment ID" });
+    const paymentId = Number(req.params.paymentId);
+    const userId = Number(req.user?.id);
 
-    const payment = await prisma.payment.findFirst({
-        where: { id, userId: Number(req.user.id) },
-        include: { refunds: true }
-    });
-    if (!payment) return res.status(404).json({ message: "Payment not found" });
-    return res.json({ payment });
+    if (!Number.isInteger(paymentId) || paymentId <= 0) {
+        return res.status(400).json({ message: "Invalid payment ID" });
+    }
+    if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(401).json({ message: "Invalid authenticated user" });
+    }
+
+    try {
+        const payment = await prisma.payment.findFirst({
+            where: { id: paymentId, userId },
+            include: {
+                refunds: {
+                    orderBy: { createdAt: "desc" }
+                },
+                reconciliations: {
+                    orderBy: { checkedAt: "desc" }
+                }
+            }
+        });
+
+        if (!payment) {
+            return res.status(404).json({ message: "Payment not found" });
+        }
+
+        return res.status(200).json({
+            success: true,
+            payment: {
+                ...payment,
+                amount: Number(payment.amount),
+                refunds: payment.refunds.map((refund) => ({
+                    ...refund,
+                    amount: Number(refund.amount)
+                })),
+                reconciliations: payment.reconciliations.map((reconciliation) => ({
+                    ...reconciliation,
+                    internalAmount: Number(reconciliation.internalAmount),
+                    providerAmount: reconciliation.providerAmount === null
+                        ? null
+                        : Number(reconciliation.providerAmount)
+                }))
+            }
+        });
+    } catch (error) {
+        console.error("Get payment error:", error);
+        return res.status(500).json({ message: "Could not retrieve payment" });
+    }
 };
 
 // POST /api/payments/:paymentId/refund
@@ -527,6 +568,7 @@ export const reversalResultCallback = async (req, res) => {
     }
 };
 
+//checks for the status of all other transactions but not pending i.e. compares the safaricom db and the payment db and sees if they match the transaction.
 export const requestRefundReconciliation = async (req, res) => {
     const refundId = Number(req.params.refundId);
     const refund = await prisma.refund.findFirst({
@@ -560,6 +602,106 @@ export const requestRefundReconciliation = async (req, res) => {
         return res.status(502).json({ message: "Could not submit refund status query." });
     }
 };
+
+// Checks the status of a pending payments #/api/payments/paymentId/reconcile
+export const requestPaymentReconciliation = async (req, res) => {
+    try {
+        const paymentId = Number(req.params.paymentId);
+
+        if (!Number.isInteger(paymentId) || paymentId <= 0) {
+            return res.status(400).json({
+                message: "Invalid payment ID"
+            });
+        }
+
+        // Find the payment belonging to this user
+        const payment = await prisma.payment.findFirst({
+            where: {
+                id: paymentId,
+                userId: Number(req.user.id)
+            }
+        });
+
+        if (!payment) {
+            return res.status(404).json({
+                message: "Payment not found. You're not the user who sent this stkpush!"
+            });
+        }
+
+        if (!payment.checkoutRequestId) {
+            return res.status(409).json({
+                message: "Payment has no M-Pesa checkout request ID"
+            });
+        }
+
+        if (payment.status !== "PENDING") {
+            return res.status(409).json({
+                message: "Only pending payments can be queried"
+            });
+        }
+
+        // Ask Safaricom for the STK Push transaction status
+        const result = await queryStkPush(
+            payment.checkoutRequestId
+        );
+
+        return res.status(200).json({
+            message: "Payment status query completed",
+            paymentId: payment.id,
+            providerResponse: result
+        });
+
+    } catch (error) {
+        console.error("Payment reconciliation error:", error);
+
+        return res.status(502).json({
+            message: "Could not query payment status"
+        });
+    }
+};
+
+
+export const reconcilePayment = async (req, res) => {
+  try {
+    const paymentId = Number(req.params.paymentId);
+
+    if (!Number.isInteger(paymentId) || paymentId <= 0) {
+      return res.status(400).json({
+        message: "Invalid payment ID.",
+      });
+    }
+
+    // Users can only reconcile their own payments.
+    const payment = await prisma.payment.findFirst({
+      where: {
+        id: paymentId,
+        userId: req.user.id,
+      },
+    });
+
+    if (!payment) {
+      return res.status(404).json({
+        message: "Payment not found.",
+      });
+    }
+
+    const result = await reconcileStkPayment(payment.id);
+
+    return res.status(200).json({
+      message: "Payment reconciliation completed.",
+      reconciliation: result,
+    });
+  } catch (error) {
+    console.error("Payment reconciliation error:", error);
+
+    return res.status(500).json({
+      message: "Unable to reconcile payment.",
+      error: error.message,
+    });
+  }
+};
+
+
 
 export const reversalStatusResultCallback = async (req, res) => {
     if (!verifyCallbackToken(req)) return res.status(403).json({ ResultCode: 1, ResultDesc: "Forbidden" });

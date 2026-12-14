@@ -19,10 +19,11 @@ Node.js and Express API for initiating Safaricom M-Pesa STK Push payments, handl
 |-- src/
 |   |-- config/db.js              # Prisma and PostgreSQL adapter
 |   |-- routes/
-|   |   |-- index.js              # Mounts payment routes under /api
+|   |   |-- index.js              # Mounts auth and payment routes under /api
 |   |   |-- paymentRoutes.js      # Payment, callback, and refund routes
 |   |-- controllers/
-|   |   |-- paymentController.js  # Request validation and database workflows
+|   |   |-- authController.js     # Registration, login, and profile workflows
+|   |   |-- paymentController.js  # Payment, callback, refund, and reconciliation workflows
 |   |-- services/payment/
 |       |-- mpesaAuthService.js
 |       |-- mpesaCommon.js
@@ -30,11 +31,11 @@ Node.js and Express API for initiating Safaricom M-Pesa STK Push payments, handl
 |       |-- mpesaReversalService.js
 |       |-- mpesaTransactionStatusService.js
 |       |-- mpesaSecurityCredential.js
+|       |-- paymentReconciliationService.js
 |-- prisma/
 |   |-- schema.prisma
 |   |-- migrations/
 |-- package.json
-|-- .env.example
 ```
 
 ## Requirements
@@ -51,13 +52,7 @@ Node.js and Express API for initiating Safaricom M-Pesa STK Push payments, handl
 npm install
 ```
 
-Create the environment file:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Update `.env` with real credentials. Do not commit `.env` or certificates.
+Create `.env` in the project root and add the variables listed below. Do not commit `.env`, private keys, certificates, or generated security credentials.
 
 Generate and apply the Prisma database schema:
 
@@ -86,6 +81,7 @@ The default server URL is `http://localhost:3000`.
 |---|---:|---|
 | `DATABASE_URL` | Yes | PostgreSQL connection string |
 | `PORT` | No | HTTP port; defaults to `3000` |
+| `JWT_SECRET` | Yes | Secret used to sign and verify authentication JWTs |
 | `CUSTOMER_KEY` | Yes | Safaricom Daraja consumer key |
 | `CUSTOMER_SECRET` | Yes | Safaricom Daraja consumer secret |
 | `MPESA_BASE_URL` | Yes | Daraja API base URL |
@@ -127,6 +123,22 @@ All payment endpoints are mounted at:
 7. The client queries or records the payment with its database ID.
 
 ## Endpoints
+
+### Authentication
+
+```text
+POST /api/auth/register
+POST /api/auth/login
+GET  /api/auth/profile/:id
+PUT  /api/auth/update/:id
+POST /api/auth/logout
+```
+
+Protected payment and profile routes require:
+
+```http
+Authorization: Bearer <JWT>
+```
 
 ### Initiate STK Push
 
@@ -186,16 +198,18 @@ Callback response:
 ### Get a Payment
 
 ```http
-GET /api/payments/id
+GET /api/payments/:paymentId
+Authorization: Bearer <JWT>
 ```
 
-The controller is designed to read an ID from `req.params.id`, so this route should be updated to `GET /api/payments/:id` before using it as a functional payment lookup.
+The returned payment includes callback result information, the M-Pesa receipt number when available, refund records, and reconciliation fields.
 
 ### Refund a Successful Payment
 
 ```http
 POST /api/payments/:paymentId/refund
 Idempotency-Key: 8-to-128-character-unique-value
+Authorization: Bearer <JWT>
 Content-Type: application/json
 ```
 
@@ -207,13 +221,51 @@ Content-Type: application/json
 
 Refunds can only be requested for successful payments containing an M-Pesa receipt number. The refund amount cannot exceed the payment amount minus prior reserved, successful, pending, or processing refunds.
 
-### Reconciliation
+### Payment Reconciliation
+
+An authenticated request for an individual pending payment can query the Daraja STK Push status API:
+
+```http
+POST /api/payments/:paymentId/reconcile
+Authorization: Bearer <JWT>
+```
+
+The reconciliation service compares the provider's final STK result with the local payment status:
+
+| M-Pesa result | Local status | Reconciliation result |
+|---|---|---|
+| Success | Success and M-Pesa receipt exists | `MATCHED` |
+| Success | Pending | `INVESTIGATING`; manual receipt/callback confirmation is required |
+| Success | Failed/cancelled/expired or reversed | `DISCREPANCY` |
+| Cancelled/expired/failed | Pending | Local status updated and reconciliation `RESOLVED` |
+| Cancelled/expired/failed | Same local status | `MATCHED` |
+| Cancelled/expired/failed | Different local status | `DISCREPANCY` |
+
+Each attempt is recorded in `PaymentReconciliation`. The payment record is updated with `reconciliationStatus`, `reconciledAt`, and `reconciliationNote`.
+
+Important limitations:
+
+- The STK query identifies a transaction by `CheckoutRequestID`.
+- A successful STK query result does not return the same callback metadata as the original STK callback.
+- The system therefore does not set a missing M-Pesa receipt from an STK query alone.
+- The implementation does not import or reconcile against an M-Pesa statement or full transaction list.
+- Batch reconciliation is available in `paymentReconciliationService.js`, subject to a 30-minute cooldown per payment, but it is not automatically scheduled.
+
+### Refund Reconciliation
 
 When a refund remains `PROCESSING`, a transaction-status query can be submitted:
 
 ```http
 POST /api/payments/refunds/:refundId/reconcile
+Authorization: Bearer <JWT>
 ```
+
+The query:
+
+- Uses the refund's original reversal `conversationId`.
+- Records the status-query originator conversation ID.
+- Enforces a 30-minute cooldown between status-query requests.
+- Leaves the refund `PROCESSING` until Safaricom sends a status callback.
 
 Safaricom status callbacks should arrive at:
 
@@ -228,6 +280,33 @@ The remaining reversal callback routes are:
 POST /api/payments/reversal/result?token=<MPESA_CALLBACK_TOKEN>
 POST /api/payments/reversal/timeout?token=<MPESA_CALLBACK_TOKEN>
 ```
+
+### Database Reconciliation Data
+
+The Prisma models retain the following reconciliation state:
+
+**Payment**
+
+- `reconciliationStatus`: `PENDING`, `MATCHED`, `DISCREPANCY`, `INVESTIGATING`, or `RESOLVED`
+- `reconciledAt`: time of the latest reconciliation outcome
+- `reconciliationNote`: human-readable explanation
+- `reconciliations`: history of provider comparisons in `PaymentReconciliation`
+
+**PaymentReconciliation**
+
+- Stores local amount/status and provider status/reference.
+- Stores a discrepancy description and check time.
+- Links every reconciliation attempt to a local payment.
+
+**Refund**
+
+- `conversationId` and `originatorConversationId` identify the reversal transaction.
+- `statusQueryRequestedAt` controls the status-query cooldown.
+- `statusQueryOriginatorConversationId` identifies a transaction-status callback.
+- `statusQueryResult` stores the raw Safaricom status callback.
+- `resultCode` and `resultReceivedAt` record reversal callback outcomes.
+
+These fields avoid overwriting provider transaction identifiers with local database IDs.
 
 ## Idempotency
 
@@ -246,14 +325,19 @@ Use HTTPS in production and keep `MPESA_CALLBACK_TOKEN` secret.
 
 ## Known Implementation Notes
 
-Before production use, verify and align the following areas:
+Before production use, verify the following:
 
-1. The payment lookup route is currently `/id`, while the controller expects `/:id`.
-2. Payment and refund endpoints require a valid bearer token; their database records are associated with `User.id`.
-3. Run Prisma validation and apply migrations before database use.
-4. The callback builder accepts `MPESA_CALLBACK_BASE_URL` and temporarily also supports the misspelled `MPESA_CALLABACK_BASE_URL`.
-5. The security-credential service should return the variable named `MPESA_SECURITY_CREDENTIAL`.
-6. The callback URL builder and M-Pesa security-credential implementation should be reviewed for typos before deploying reversal workflows.
+1. Payment, refund, reconciliation, and profile endpoints require a valid bearer token. Their database records are associated with `User.id`.
+2. Run `npx prisma validate`, generate the Prisma client, and apply migrations before starting the API.
+3. Migration 2 contains the payment reconciliation fields and the base refund conversation fields, but the schema now also defines:
+   - `Refund.statusQueryOriginatorConversationId`
+   - `Refund.resultCode`
+   - `Refund.resultReceivedAt`
+   
+   Generate and apply a migration for these refund fields before calling reversal or refund-status reconciliation workflows.
+4. `MPESA_CALLBACK_BASE_URL` must be a complete HTTP or HTTPS URL.
+5. Reversal workflows require the initiator name and a valid security credential. Keep certificates and encrypted credentials outside source control.
+6. The individual payment reconciliation route should remain behind authentication and should only reconcile a payment owned by the authenticated user.
 
 ## Troubleshooting
 
